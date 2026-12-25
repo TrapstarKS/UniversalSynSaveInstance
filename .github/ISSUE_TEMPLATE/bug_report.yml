@@ -66,13 +66,10 @@ body:
       description: Your full script, including the options/settings you passed. Options matter.
       render: lua
       value: |
-        local Params = {
-            RepoURL = "https://raw.githubusercontent.com/luau/UniversalSynSaveInstance/main/",
-            SSI = "saveinstance",
-        }
-        local synsaveinstance = loadstring(game:HttpGet(Params.RepoURL .. Params.SSI .. ".luau", true), Params.SSI)()
+        local URL = "https://github.com/TrapstarKS/UniversalSynSaveInstance/releases/latest/download/saveinstance.luau"
+        local synsaveinstance = loadstring(game:HttpGet(URL, true), "saveinstance")()
 
-        local Options = {} -- Documentation here https://luau.github.io/UniversalSynSaveInstance/api/SynSaveInstance
+        local Options = {}
 
         synsaveinstance(Options)
     validations:

@@ -1,20 +1,19 @@
 > [!IMPORTANT]
 > Independent, unofficial project. Not affiliated with, endorsed by, or officially connected to Roblox Corporation. "Luau" is a trademark of Roblox Corporation.
 <p align="center">
-  <img height="300px" style="margin: 0; padding: 0" src=".moonwave\static\logo.png" />
+  <img height="300px" style="margin: 0; padding: 0" src=".moonwave/static/logo.png" />
 </p>
 
 # Loadstring
 
 ```lua
-local Params = {
- RepoURL = "https://raw.githubusercontent.com/luau/UniversalSynSaveInstance/main/",
- SSI = "saveinstance",
-}
-local synsaveinstance = loadstring(game:HttpGet(Params.RepoURL .. Params.SSI .. ".luau", true), Params.SSI)()
-local Options = {} -- Documentation here https://luau.github.io/UniversalSynSaveInstance/api/UniversalSynSaveInstance
+local URL = "https://github.com/TrapstarKS/UniversalSynSaveInstance/releases/latest/download/saveinstance.luau"
+local synsaveinstance = loadstring(game:HttpGet(URL, true), "saveinstance")()
+local Options = {} -- Every option is described in saveinstance.luau (search for "@field")
 synsaveinstance(Options)
 ```
+
+This always loads the latest published [release](https://github.com/TrapstarKS/UniversalSynSaveInstance/releases).
 
 # Universal Syn Save Instance
 
@@ -25,7 +24,7 @@ Reason: Many tools fail miserably at providing good user experience when it come
 > As stated under the Section 7 (b) in the LICENSE:
 > - You **MUST** always include the following Credit string: `UniversalSynSaveInstance https://discord.gg/wx4ThpAsmw`
 > - You are **NOT** allowed to claim authorship of the source code provided in this repository
-> - You **MUST** always include the following [License](https://github.com/luau/UniversalSynSaveInstance/blob/main/LICENSE)
+> - You **MUST** always include the following [License](https://github.com/TrapstarKS/UniversalSynSaveInstance/blob/main/LICENSE)
 
 ## Disclaimer
 
@@ -42,7 +41,7 @@ The maintainers do not support or condone misuse of this software and are not re
 
 # Documentation
 
-[Documentation]
+Every option is described in [saveinstance.luau][Documentation] (search for `@field`).
 
 # 💖 Support Us & Our Work
 
@@ -114,7 +113,7 @@ resources include:
 
 \*\*\* View source code of this file for more credits
 
-[Documentation]: https://luau.github.io/UniversalSynSaveInstance/api/UniversalSynSaveInstance
+[Documentation]: https://github.com/TrapstarKS/UniversalSynSaveInstance/blob/main/saveinstance.luau
 [@Acrillis]: https://github.com/Acrillis
 [@Anaminus]: https://github.com/Anaminus
 [@Dekkonot]: https://github.com/Dekkonot
