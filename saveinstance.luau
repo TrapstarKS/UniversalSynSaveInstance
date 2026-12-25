@@ -59,25 +59,192 @@ local service = setmetatable({}, {
 	end,
 })
 
-local StreamBuffer
-do
-	local filename = "StreamBuffer"
+--[[
+	StreamBuffer
 
-	StreamBuffer = loadstring(
-		game:HttpGet("https://raw.githubusercontent.com/TrapstarKS/UniversalSynSaveInstance/main/utils/" .. filename .. ".luau", true),
-		filename
-	)()
+	A growable wrapper around Luau's `buffer` type.
+
+	Why: we don't know the final size of an INST/PROP/PRNT chunk up front
+	without walking the whole instance tree twice. Instead:
+	  1. start with a reasonably-sized buffer (default 4KB)
+	  2. double capacity whenever a write would overflow it
+	  3. buffer.copy old -> new on grow
+]]
+local StreamBuffer = {}
+StreamBuffer.__index = StreamBuffer
+do
+	local DEFAULT_CAPACITY = 4096
+	local MAX_CAPACITY = 2 ^ 30 -- buffer.create errors above 1 GiB
+
+	function StreamBuffer.new(initialCapacity)
+		local cap = initialCapacity or DEFAULT_CAPACITY
+		return setmetatable({
+			buf = buffer.create(cap),
+			len = 0,
+			cap = cap,
+		}, StreamBuffer)
+	end
+
+	function StreamBuffer:reserve(extra)
+		local needed = self.len + extra
+		if needed <= self.cap then
+			return
+		end
+
+		local newCap = math.max(math.min(self.cap * 2, MAX_CAPACITY), needed, 64)
+
+		local newBuf = buffer.create(newCap)
+		buffer.copy(newBuf, 0, self.buf, 0, self.len)
+
+		self.buf = newBuf
+		self.cap = newCap
+	end
+
+	function StreamBuffer:allocRegion(size)
+		self:reserve(size)
+		local base = self.len
+		self.len += size
+		return base
+	end
+
+	function StreamBuffer:writeu8(v)
+		self:reserve(1)
+		buffer.writeu8(self.buf, self.len, v)
+		self.len += 1
+	end
+
+	function StreamBuffer:writeu16(v)
+		self:reserve(2)
+		buffer.writeu16(self.buf, self.len, v)
+		self.len += 2
+	end
+
+	function StreamBuffer:writei16(v)
+		self:reserve(2)
+		buffer.writei16(self.buf, self.len, v)
+		self.len += 2
+	end
+
+	function StreamBuffer:writeu32(v)
+		self:reserve(4)
+		buffer.writeu32(self.buf, self.len, v)
+		self.len += 4
+	end
+
+	function StreamBuffer:writei32(v)
+		self:reserve(4)
+		buffer.writei32(self.buf, self.len, v)
+		self.len += 4
+	end
+
+	function StreamBuffer:writef32(v)
+		self:reserve(4)
+		buffer.writef32(self.buf, self.len, v)
+		self.len += 4
+	end
+
+	function StreamBuffer:writef64(v)
+		self:reserve(8)
+		buffer.writef64(self.buf, self.len, v)
+		self.len += 8
+	end
+
+	function StreamBuffer:writestring(s)
+		local n = #s
+		self:reserve(n)
+		buffer.writestring(self.buf, self.len, s)
+		self.len += n
+	end
+
+	function StreamBuffer:writeLenString(s)
+		self:writeu32(#s)
+		self:writestring(s)
+	end
+
+	function StreamBuffer:fill(value, count)
+		self:reserve(count)
+		buffer.fill(self.buf, self.len, value, count)
+		self.len += count
+	end
+
+	-- Absolute-offset single-byte write into an already-reserved region.
+	-- `offset` is a byte offset from the start of the buffer, NOT relative to
+	-- self.len. Caller must have reserved it via allocRegion first.
+	function StreamBuffer:pokeu8(offset, v)
+		buffer.writeu8(self.buf, offset, v)
+	end
+
+	function StreamBuffer:tostring()
+		return buffer.readstring(self.buf, 0, self.len)
+	end
 end
 
-local global_container
-do
-	local filename = "UniversalMethodFinder"
+local global_container = GLOBAL_ENV.globalcontainer
+if not global_container then
+	global_container = {}
+	GLOBAL_ENV.globalcontainer = global_container
+end
+do -- UniversalMethodFinder
+	local genvs = {}
+	if getgenv then
+		table.insert(genvs, getgenv())
+	end
+	table.insert(genvs, shared)
+	table.insert(genvs, _G)
 
-	local finder
-	finder, global_container = loadstring(
-		game:HttpGet("https://raw.githubusercontent.com/TrapstarKS/UniversalSynSaveInstance/main/utils/" .. filename .. ".luau", true),
-		filename
-	)()
+	local HARD_LIMIT = 10
+	local depth, query, matchedall = 0, {}, false
+	local antioverflow = {} -- prevents infinite / cross-reference
+
+	local function recurseEnv(env, envname)
+		if env == global_container or antioverflow[env] then
+			return
+		end
+		antioverflow[env] = true
+
+		depth += 1
+		for name, val in next, env do
+			if matchedall then
+				break
+			end
+
+			local Type = type(val)
+
+			if Type == "table" then
+				if depth < HARD_LIMIT then
+					recurseEnv(val, name)
+				end
+			elseif Type == "function" then -- This optimizes the speeds but if someone manages (??) to fool this then rip
+				name = string.lower(tostring(name))
+				for methodname, pattern in query do
+					if pattern(name, envname) then
+						global_container[methodname] = val
+						query[methodname] = nil
+					end
+				end
+				matchedall = next(query) == nil
+			end
+		end
+		depth -= 1
+	end
+
+	local function finder(patterns)
+		for methodname, pattern in patterns do
+			if not string_find(pattern, "return") then
+				pattern = "return " .. pattern
+			end
+			query[methodname] = loadstring(pattern)
+		end
+
+		recurseEnv(genvs)
+
+		-- fallback to __index inheritance
+		for methodname in patterns do
+			if not global_container[methodname] then
+				global_container[methodname] = loadstring("return " .. methodname)() -- ! getfenv would turn off builtin fastcalls for this whole script
+			end
+		end
+	end
 
 	finder({
 		-- request = 'string.find(...,"request",nil,true) and not string.find(...,"internal",nil,true)',
@@ -94,7 +261,7 @@ do
 		protectgui = 'string.find(...,"protect",nil,true) and string.find(...,"ui",nil,true) and not string.find(...,"un",nil,true)',
 		setrbxclipboard = 'string.find(...,"set",nil,true) and string.find(...,"rbx",nil,true) and string.find(...,"clipboard",nil,true)',
 		-- setthreadidentity = 'string.find(...,"identity",nil,true) and string.find(...,"set",nil,true)',
-	}, true, 10)
+	})
 end
 
 local identify_executor = identifyexecutor or getexecutorname or whatexecutor
@@ -472,6 +639,9 @@ end
 -- 64-bit zigzag from a Lua number. Doubling happens on the halves so it
 -- never round-trips through a double.
 local function zigzag64(v)
+	if v >= 2 ^ 63 then -- int64 max reads back rounded up to 2^63
+		return 0xFFFFFFFF, 0xFFFFFFFE
+	end
 	local neg = v < 0
 	local hi, lo = splitU64(neg and -v or v)
 
@@ -1281,15 +1451,11 @@ local Binary_Encoders = {
 	["Vector3int16"] = i16Encoder("X", "Y", "Z"),
 
 	["NumberSequence"] = function(sbuf, vals, n)
-		local total = 4 * n
-		for i = 1, n do
-			total += 12 * #vals[i].Keypoints
-		end
-		local o = sbuf:allocRegion(total)
-		local buf = sbuf.buf
 		local wu32, wf32 = buffer.writeu32, buffer.writef32
 		for i = 1, n do
 			local keypoints = vals[i].Keypoints
+			local o = sbuf:allocRegion(4 + 12 * #keypoints)
+			local buf = sbuf.buf
 			wu32(buf, o, #keypoints)
 			o += 4
 			for _, kp in keypoints do
@@ -1301,15 +1467,11 @@ local Binary_Encoders = {
 		end
 	end,
 	["ColorSequence"] = function(sbuf, vals, n)
-		local total = 4 * n
-		for i = 1, n do
-			total += 20 * #vals[i].Keypoints
-		end
-		local o = sbuf:allocRegion(total)
-		local buf = sbuf.buf
 		local wu32, wf32 = buffer.writeu32, buffer.writef32
 		for i = 1, n do
 			local keypoints = vals[i].Keypoints
+			local o = sbuf:allocRegion(4 + 20 * #keypoints)
+			local buf = sbuf.buf
 			wu32(buf, o, #keypoints)
 			o += 4
 			for _, kp in keypoints do
@@ -1510,7 +1672,10 @@ end
 local XML_Encoders
 XML_Encoders = {
 	_cdata = function(raw) -- ? Normally Roblox doesn't use CDATA unless the string has newline characters (\n); We rather CDATA everything for sake of speed
-		return "<![CDATA[" .. raw .. "]]>"
+		if string_find(raw, "\0") then
+			raw = string.gsub(raw, "\0", "")
+		end
+		return string_find(raw, "]]>") and string.gsub(raw, ESCAPES_PATTERN, ESCAPES) or "<![CDATA[" .. raw .. "]]>"
 	end,
 	_normalizeNumber = function(raw)
 		if raw ~= raw then
@@ -1543,10 +1708,11 @@ XML_Encoders = {
 		end
 	end,
 	_vector = function(X, Y, Z)
-		local Value = "<X>" .. X .. "</X><Y>" .. Y .. "</Y>"
+		local _normalizeNumber = XML_Encoders._normalizeNumber
+		local Value = "<X>" .. _normalizeNumber(X) .. "</X><Y>" .. _normalizeNumber(Y) .. "</Y>"
 
 		if Z then
-			Value ..= "<Z>" .. Z .. "</Z>"
+			Value ..= "<Z>" .. _normalizeNumber(Z) .. "</Z>"
 		end
 
 		return Value
@@ -1567,31 +1733,39 @@ XML_Encoders = {
 	end,
 	CFrame = function(raw)
 		local X, Y, Z, R00, R01, R02, R10, R11, R12, R20, R21, R22 = raw:GetComponents()
+		local _normalizeNumber = XML_Encoders._normalizeNumber
 		return XML_Encoders._vector(X, Y, Z)
 			.. "<R00>"
-			.. R00
+			.. _normalizeNumber(R00)
 			.. "</R00><R01>"
-			.. R01
+			.. _normalizeNumber(R01)
 			.. "</R01><R02>"
-			.. R02
+			.. _normalizeNumber(R02)
 			.. "</R02><R10>"
-			.. R10
+			.. _normalizeNumber(R10)
 			.. "</R10><R11>"
-			.. R11
+			.. _normalizeNumber(R11)
 			.. "</R11><R12>"
-			.. R12
+			.. _normalizeNumber(R12)
 			.. "</R12><R20>"
-			.. R20
+			.. _normalizeNumber(R20)
 			.. "</R20><R21>"
-			.. R21
+			.. _normalizeNumber(R21)
 			.. "</R21><R22>"
-			.. R22
+			.. _normalizeNumber(R22)
 			.. "</R22>",
 			"CoordinateFrame"
 	end,
 
 	Color3 = function(raw)
-		return "<R>" .. raw.R .. "</R><G>" .. raw.G .. "</G><B>" .. raw.B .. "</B>"
+		local _normalizeNumber = XML_Encoders._normalizeNumber
+		return "<R>"
+			.. _normalizeNumber(raw.R)
+			.. "</R><G>"
+			.. _normalizeNumber(raw.G)
+			.. "</G><B>"
+			.. _normalizeNumber(raw.B)
+			.. "</B>"
 	end,
 	Color3uint8 = function(raw)
 		return 0xFF000000
@@ -1677,7 +1851,7 @@ XML_Encoders = {
 			or CustomPhysics
 	end,
 	ProtectedString = function(raw)
-		return string_find(raw, "]]>") and string.gsub(raw, ESCAPES_PATTERN, ESCAPES) or XML_Encoders._cdata(raw)
+		return XML_Encoders._cdata(raw)
 	end,
 	Ray = function(raw)
 		local vector3 = XML_Encoders.Vector3
@@ -1724,17 +1898,18 @@ XML_Encoders = {
 			.. raw.EasingStyle.Name
 	end,
 	UDim = function(raw)
-		return "<S>" .. raw.Scale .. "</S><O>" .. raw.Offset .. "</O>"
+		return "<S>" .. XML_Encoders._normalizeNumber(raw.Scale) .. "</S><O>" .. raw.Offset .. "</O>"
 	end,
 	UDim2 = function(raw)
 		local X, Y = raw.X, raw.Y
+		local _normalizeNumber = XML_Encoders._normalizeNumber
 
 		return "<XS>"
-			.. X.Scale
+			.. _normalizeNumber(X.Scale)
 			.. "</XS><XO>"
 			.. X.Offset
 			.. "</XO><YS>"
-			.. Y.Scale
+			.. _normalizeNumber(Y.Scale)
 			.. "</YS><YO>"
 			.. Y.Offset
 			.. "</YO>"
@@ -1765,11 +1940,12 @@ XML_Encoders = {
 	double = nil, -- Float64
 	float = nil, -- Float32
 	int = nil, -- Int32
-	int64 = nil, -- Int64 (long)
+	int64 = function(raw) -- Int64 (long)
+		-- tostring rounds past 2^53 (-2^63 gives -9223372036854776000, which is out of range)
+		return raw == 2 ^ 63 and "9223372036854775807" or string.format("%d", raw)
+	end,
 	string = function(raw)
-		return (raw == nil or raw == "") and ""
-			or string_find(raw, "]]>") and string.gsub(raw, ESCAPES_PATTERN, ESCAPES)
-			or XML_Encoders._cdata(string.gsub(raw, "\0", ""))
+		return (raw == nil or raw == "") and "" or XML_Encoders._cdata(raw)
 	end,
 
 	--------------------------------------------------------------
@@ -1798,7 +1974,6 @@ for encoderName, redirectName in
 		double = "_normalizeNumber",
 		float = "_normalizeNumber",
 		int = "_normalizeNumber",
-		int64 = "_normalizeNumber",
 	}
 do
 	XML_Encoders[encoderName] = XML_Encoders[redirectName]
@@ -2164,8 +2339,8 @@ do
 
 	--[[
 		For more info:
-		- https://github.com/luau/UniversalSynSaveInstance/blob/main/Tools/NotScriptable-Related/Potentially%20Missing%20Properties%20Dumper/Potentially%20Missing%20Properties%20Dumper.luau
-		- https://github.com/luau/UniversalSynSaveInstance/blob/main/Tools/NotScriptable-Related/NotScriptable%20Dumper/NotScriptable%20Dumper.py
+		- https://github.com/TrapstarKS/UniversalSynSaveInstance/blob/main/Tools/NotScriptable-Related/Potentially%20Missing%20Properties%20Dumper/Potentially%20Missing%20Properties%20Dumper.luau
+		- https://github.com/TrapstarKS/UniversalSynSaveInstance/blob/main/Tools/NotScriptable-Related/NotScriptable%20Dumper/NotScriptable%20Dumper.py
 		]]
 	local NotScriptableFixes = {
 		Instance = {
@@ -2733,6 +2908,7 @@ do
 			AcquisitionMethod = "LastUsedModificationMethod", -- ? Not sure, RobloxScriptSecurity
 			Materials = function(instance)
 				local slots = {}
+				local canCheckInvalid = true
 				-- custom slots start at 2 (0/1 are Air and Water); the engine errors past its last slot
 				-- ("slotIndex is out of range"), so stop there instead of hardcoding the limit. The cap
 				-- is the u32 slotIndex field of the blob.
@@ -2751,15 +2927,24 @@ do
 							materialVariant = materialVariant,
 							color = color,
 						})
-					elseif instance:IsMaterialSlotInvalid(slotIndex) then
-						-- Reset slots are saved as a magenta Sand placeholder
-						table.insert(slots, {
-							slotIndex = slotIndex,
-							baseMaterial = Enum.Material.Sand.Value,
-							materialVariant = "__RBX_InvalidMaterialVariant__",
-							color = Color3.fromRGB(255, 0, 254),
-						})
+					elseif canCheckInvalid then
+						local invalid
+						canCheckInvalid, invalid = pcall(instance.IsMaterialSlotInvalid, instance, slotIndex) -- RobloxScriptSecurity
+
+						if canCheckInvalid and invalid then
+							-- Reset slots are saved as a magenta Sand placeholder
+							table.insert(slots, {
+								slotIndex = slotIndex,
+								baseMaterial = Enum.Material.Sand.Value,
+								materialVariant = "__RBX_InvalidMaterialVariant__",
+								color = Color3.fromRGB(255, 0, 254),
+							})
+						end
 					end
+				end
+
+				if not canCheckInvalid and #slots == 0 then
+					return __BREAK
 				end
 
 				local size = 8 -- header
@@ -3154,6 +3339,7 @@ do
 
 	FetchAPI = function()
 		local FILE_NAME = USSI_FOLDER .. "API_DUMP.json"
+		local CACHE_KEY = FULL_VERSION .. "/trimmed1" -- ! change the suffix whenever trimDump keeps something else
 
 		local API_Dump
 
@@ -3162,7 +3348,7 @@ do
 			[1] = function()
 				local res = readfile(FILE_NAME)
 				if res and res ~= "" then
-					return service.HttpService:JSONDecode(res)[FULL_VERSION]
+					return service.HttpService:JSONDecode(res)[CACHE_KEY]
 				end
 			end,
 			[2] = function() -- version-history.json -> exact_match -> zbeta -> LIVE -> sibling major matches
@@ -3176,10 +3362,11 @@ do
 						is_matched = true
 						if version_hash and not matched[version_hash] then -- ! this might cause issues if different file_versions point to the same version_hash (never happened)
 							matched[version_hash] = true
-							if not noinsert then -- to avoid fetching duplicates
+							local is_exact = string.sub(FULL_VERSION, -#patch_commit) == patch_commit
+							if not (noinsert and is_exact) then -- to avoid fetching duplicates
 								table.insert(matching_versions, version_hash) -- ? Retain the order (by latest)
 							end
-							if string.sub(FULL_VERSION, -#patch_commit) == patch_commit then
+							if is_exact then
 								return version_hash -- exact match
 							end
 						end
@@ -3230,6 +3417,28 @@ do
 					return nil
 				end
 
+				local function trimDump(classes)
+					local trimmed = table.create(#classes)
+					for i, class in classes do
+						local members = {}
+						for _, member in class.Members do
+							local MemberType = member.MemberType
+							if MemberType == "Property" or MemberType == "Function" then
+								table.insert(members, {
+									Name = member.Name,
+									MemberType = MemberType,
+									ValueType = member.ValueType,
+									Serialization = member.Serialization,
+									Tags = MemberType == "Property" and member.Tags or nil,
+								})
+							end
+						end
+						trimmed[i] =
+							{ Name = class.Name, Superclass = class.Superclass, Tags = class.Tags, Members = members }
+					end
+					return trimmed
+				end
+
 				do
 					local o, r = pcall(
 						game.HttpGet,
@@ -3237,7 +3446,7 @@ do
 						"https://raw.githubusercontent.com/setup-rbxcdn/setup-rbxcdn.github.io/refs/heads/main/version-history/Windows/Studio64.json",
 						true
 					)
-					if o then
+					if o and r then
 						local version_history = string.split(r, "\n")
 						version_history[#version_history] = nil -- the "}"
 						-- 1. version-history pass (bottom-up)
@@ -3285,7 +3494,7 @@ do
 						end
 					end
 				end
-				return dump
+				return dump and trimDump(dump)
 			end,
 			[3] = function()
 				-- ! Some execs (like Xeno) error on ReflectionService.GetClasses due to their ProxyService
@@ -3399,12 +3608,12 @@ do
 
 		for i, fetcher in APIDUMP_FETCHERS do
 			local o, r = pcall(fetcher)
-			if o and r then
+			if o and type(r) == "table" and next(r) then
 				API_Dump = r
 				if i == 2 then -- relies on [2] being the same
 					if writefile then
 						local ok, err =
-							pcall(writefile, FILE_NAME, service.HttpService:JSONEncode({ [FULL_VERSION] = API_Dump }))
+							pcall(writefile, FILE_NAME, service.HttpService:JSONEncode({ [CACHE_KEY] = API_Dump }))
 						if not ok then
 							warn("[DEBUG] DUMP writefile error", err)
 						end
@@ -3417,8 +3626,17 @@ do
 			end
 		end
 
+		if not API_Dump then
+			error("every source of the API Dump failed", 0)
+		end
+
+		-- roblox ignores first-char case when indexing, so normalize for comparison
+		local function normalizeName(name)
+			return string.lower(string.sub(name, 1, 1)) .. string.sub(name, 2)
+		end
+
 		local classList = {}
-		local tmp_classDict, tmp_classParents = {}, {}
+		local tmp_classDict, tmp_classParents, tmp_classNames = {}, {}, {}
 
 		local ClassesWhitelist, ClassesBlacklist = ClassPropertyExceptions.Whitelist, ClassPropertyExceptions.Blacklist
 
@@ -3427,11 +3645,12 @@ do
 		-- First pass (prep)
 		for _, API_Class in API_Dump_Decoded do
 			local ClassName = API_Class.Name
-			local props = {}
+			local props, names = {}, {}
 
 			for _, Member in API_Class.Members do
 				local MemberType = Member.MemberType
 				if MemberType == "Property" or MemberType == "Function" then
+					names[normalizeName(Member.Name)] = true
 					props[Member.Name] = {
 						ValueType = MemberType == "Property" and Member.ValueType.Name,
 						MemberType = MemberType,
@@ -3441,6 +3660,7 @@ do
 			end
 
 			tmp_classDict[ClassName] = props
+			tmp_classNames[ClassName] = names
 			tmp_classParents[ClassName] = API_Class.Superclass
 		end
 
@@ -3498,7 +3718,7 @@ do
 										ClassName,
 										REFLECTION_FILTER
 									)
-									if o then
+									if o and properties then -- nil when the client doesn't have this class
 										for _, property in properties do
 											ContentProperties[property.Name] = property.Serialized
 										end
@@ -3567,24 +3787,12 @@ do
 								Property.Optional = string.sub(ValueType_Name, 9)
 							end
 							-- detect properties that shadow an ancestor (e.g. AnimationRigData.parent shadows Instance.parent)
-							-- roblox ignores first-char case when indexing, so normalize for comparison
-							local propNameNorm = string.lower(string.sub(PropertyName, 1, 1))
-								.. string.sub(PropertyName, 2)
+							local propNameNorm = normalizeName(PropertyName)
 							local super = tmp_classParents[ClassName]
 							while super do
-								local superProps = tmp_classDict[super]
-								if superProps then
-									for parentName in superProps do
-										if
-											string.lower(string.sub(parentName, 1, 1)) .. string.sub(parentName, 2)
-											== propNameNorm
-										then
-											Property.Shadows = true
-											break
-										end
-									end
-								end
-								if Property.Shadows then
+								local superNames = tmp_classNames[super]
+								if superNames and superNames[propNameNorm] then
+									Property.Shadows = true
 									break
 								end
 								super = tmp_classParents[super]
@@ -3778,12 +3986,8 @@ end
 	@function synsaveinstance
 	Save the current place, one [Instance], or a group of [Instance]s. Example:
 	```lua
-	local Params = {
-		RepoURL = "https://raw.githubusercontent.com/TrapstarKS/UniversalSynSaveInstance/main/",
-		SSI = "saveinstance",
-	}
-
-	local synsaveinstance = loadstring(game:HttpGet(Params.RepoURL .. Params.SSI .. ".luau", true), Params.SSI)()
+	local URL = "https://github.com/TrapstarKS/UniversalSynSaveInstance/releases/latest/download/saveinstance.luau"
+	local synsaveinstance = loadstring(game:HttpGet(URL, true), "saveinstance")()
 
 	local SaveInstanceOptions = { SafeMode = true, DecompileTimeout = 15, SaveBytecode = true }
 
@@ -3807,11 +4011,14 @@ end
 -- *   SaveInstanceOptions -> options (supported properties are probed; executor sets vary)
 -- *   string   -> FilePath option
 -- *   Instance -> Object option
-local function synsaveinstance(...)
+local function synsaveinstance(session, ...)
 	if USSI.Running then
 		return error("saveinstance is already initializing another save", 2)
 	end
 	USSI.Running = true
+	session.Abort = function()
+		USSI.Running = nil
+	end
 	-- do -- ? Causes issues on SirHurt (Kick lacking Capability "Consequences"), let threads operate on their default/preferred identity set by the developers
 	-- 	local setthreadidentity = global_container.setthreadidentity
 	-- 	if setthreadidentity then
@@ -4347,9 +4554,7 @@ local function synsaveinstance(...)
 		local execName, execVersion = "UNKNOWN", "0"
 		if identify_executor then
 			execName, execVersion = identify_executor()
-			if not execVersion then
-				execVersion = "0"
-			end
+			execName, execVersion = tostring(execName or "UNKNOWN"), tostring(execVersion or "0")
 		end
 		EXEC_STATE_KEY = sanitizeFileName(execName .. "_" .. execVersion .. "_" .. FULL_VERSION)
 		if readfile then
@@ -4526,6 +4731,9 @@ local function synsaveinstance(...)
 		end
 
 		savedFiles[placename] = true
+		session.Abort = function()
+			savedFiles[placename] = nil
+		end
 
 		if mode ~= "scripts" then
 			IgnorePropertiesOfNotScriptsOnScriptsMode = nil
@@ -4676,19 +4884,14 @@ local function synsaveinstance(...)
 		LoadingThread = task.spawn(function()
 			local chars = { "|", "/", "—", "\\" }
 			local i = 0
-			while true do
-				while not IsLoading do
-					task.wait()
+			while IsLoading do
+				i = i % #chars + 1
+				if StatusText and LoadingText then
+					StatusText.Text = LoadingText .. " " .. chars[i]
 				end
-
-				while IsLoading do
-					i = i % #chars + 1
-					if StatusText and LoadingText then
-						StatusText.Text = LoadingText .. " " .. chars[i]
-					end
-					task.wait(0.25)
-				end
+				task.wait(0.25)
 			end
+			LoadingThread = nil
 		end)
 	end
 
@@ -4730,7 +4933,12 @@ local function synsaveinstance(...)
 		local function spawnWorker()
 			return task.spawn(function()
 				while true do
+					local idleSince = os.clock()
 					while not pendingJob do
+						if os.clock() - idleSince > 1 then
+							worker = nil
+							return
+						end
 						task.wait()
 					end
 
@@ -4815,11 +5023,13 @@ local function synsaveinstance(...)
 	local function formatDecompiled(ok, result)
 		if not result then
 			ok, result = false, "Empty Output"
+		elseif type(result) ~= "string" then
+			ok, result = false, tostring(result)
 		end
 		if ok then
 			return (string.gsub(result, "\0", "\\0")) -- ? Some decompilers sadly output \0 which prevents files from opening
 		end
-		return "--[[ Failed to decompile. Reason:\n" .. (result or "") .. "\n]]"
+		return "--[[ Failed to decompile. Reason:\n" .. result .. "\n]]", true
 	end
 
 	local function isServerOnlyScript(instance)
@@ -4918,8 +5128,8 @@ local function synsaveinstance(...)
 					if ok == false then
 						ok, result = decompileConcurrently(group[1])
 					end
-					local output = formatDecompiled(ok, result)
-					if ScriptCache and type(key) == "string" then
+					local output, failed = formatDecompiled(ok, result)
+					if ScriptCache and type(key) == "string" and not failed then
 						ldeccache[key] = output
 					end
 					for _, script in group do
@@ -4991,9 +5201,10 @@ local function synsaveinstance(...)
 				-- task.wait() -- TODO Maybe remove?
 			end
 
-			local output = formatDecompiled(run_with_loading("Decompiling " .. script.Name, true, nil, decomp, script))
+			local output, failed =
+				formatDecompiled(run_with_loading("Decompiling " .. script.Name, true, nil, decomp, script))
 
-			if ScriptCache and bytecode then -- TODO there might(?) be an edgecase where it manages to decompile (built-in) even though getscriptbytecode failed, and the output won't get cached
+			if ScriptCache and bytecode and not failed then -- TODO there might(?) be an edgecase where it manages to decompile (built-in) even though getscriptbytecode failed, and the output won't get cached
 				ldeccache[bytecode] = output -- ? Should we cache even if it timed out?
 				if __DEBUG_MODE then
 					__DEBUG_MODE("Cached", script:GetFullName())
@@ -5034,8 +5245,8 @@ local function synsaveinstance(...)
 	local function sourceAssetIdFor(instance)
 		local assetId = sourceAssetIds[instance]
 		if assetId == nil then
-			local result = instance.SourceAssetId
-			assetId = result > 0 and result or false
+			local ok, result = pcall(index, instance, "SourceAssetId") -- ! Needs the RobloxScript capability
+			assetId = ok and result > 0 and result or false
 			sourceAssetIds[instance] = assetId
 		end
 		return assetId or nil
@@ -5048,9 +5259,9 @@ local function synsaveinstance(...)
 			return false
 		end
 		local key = nodeKey(loaded)
-		local root = assetNodeTree(loaded)
+		local read, root = pcall(assetNodeTree, loaded)
 		loaded:Destroy()
-		return { children = { [key] = root } }
+		return read and { children = { [key] = root } }
 	end
 
 	local function sourceFromAsset(assetId, chain)
@@ -5228,7 +5439,7 @@ local function synsaveinstance(...)
 
 	local function filterPropVal(result, property, category, optional) -- ? raw == nil thanks to SerializedDefaultAttributes; "can't get value" - due to WriteOnly tag;  "Invalid value for enum " - "StreamingPauseMode" (old games probably) Roexec
 		if result == nil then
-			return not nilIsValid(category, optional)
+			return not (nilIsValid(category, optional) or property.ValueType == "PhysicalProperties")
 		end
 		if result == "can't get value" then
 			return true
@@ -5249,7 +5460,7 @@ local function synsaveinstance(...)
 	end
 
 	local GHPDatatypeState = {}
-	local GHPShadowed = true -- true when ghp returns the shadowed (parent) property value instead of the shadow
+	local GHPShadowed = USSI.GHPShadowed ~= false -- only tested on the first run; true when ghp returns the shadowed (parent) property value instead of the shadow
 
 	local function ghpDatatypeAllowed(valueType)
 		local state = GHPDatatypeState[valueType]
@@ -5284,7 +5495,7 @@ local function synsaveinstance(...)
 
 	local function ghpDatatypeReport(valueType, ok)
 		local wantState = ok and "ok" or "failed"
-		if GHP[valueType] == wantState then
+		if GHP[valueType] == wantState or GHP[valueType] == "ok" then -- a type that worked isn't broken because one property fails
 			return
 		end
 		GHP[valueType] = wantState
@@ -5292,6 +5503,14 @@ local function synsaveinstance(...)
 		saveExecState()
 	end
 
+	-- ! A way to read a property is given up only when it never worked for the class, one odd instance must not hide it from the rest
+	local function isExhausted(property, route)
+		local misses = (property[route] or 0) + 1
+		property[route] = misses
+		return misses >= 16
+	end
+
+	-- Returns __BREAK when unreadable, and as 2nd value whether there's no way left to read it for this class
 	local function readProperty(instance, property)
 		local PropertyName, ValueType, CanRead, Special =
 			property.Name, property.ValueType, property.CanRead, property.Special
@@ -5325,6 +5544,7 @@ local function synsaveinstance(...)
 		end
 
 		local Category, Optional = property.Category, property.Optional
+		local attempted = false
 
 		if CanRead ~= false then
 			local GHPKey = (Category == "Enum" or Category == "Class") and Category or ValueType
@@ -5333,42 +5553,44 @@ local function synsaveinstance(...)
 				if property.Shadows and GHPShadowed then
 					property.CanRead = false
 				elseif gethiddenproperty and ghpDatatypeAllowed(GHPKey) then
+					attempted = true
 					local ok, result = pcall(gethiddenproperty, instance, PropertyName)
+					ok = ok and not filterPropVal(result, property, Category, Optional)
+
+					ghpDatatypeReport(GHPKey, ok)
+
 					if ok then
 						raw = result
-					end
-
-					local filtered = filterPropVal(raw, property, Category, Optional)
-					local realFailure = filtered and not (result == nil and nilIsValid(Category, Optional))
-
-					ghpDatatypeReport(GHPKey, ok and not realFailure)
-
-					if filtered then
-						if realFailure then
-							if __DEBUG_MODE then
-								__DEBUG_MODE("Filtered", PropertyName)
-							end
+						property.CanRead = true
+					else
+						if __DEBUG_MODE then
+							__DEBUG_MODE("Filtered", PropertyName)
+						end
+						if not CanRead and isExhausted(property, "ReadMisses") then
 							property.CanRead = false
 						end
-						raw = __BREAK
 					end
 				end
 			elseif CanRead then
 				raw = instance[PropertyName]
 			else
+				attempted = true
 				local ok, result = pcall(index, instance, PropertyName)
 				if ok then
 					raw = result
 				elseif not (property.Shadows and GHPShadowed) and gethiddenproperty and ghpDatatypeAllowed(GHPKey) then
 					ok, result = pcall(gethiddenproperty, instance, PropertyName)
-					ghpDatatypeReport(GHPKey, ok and not filterPropVal(result, property, Category, Optional))
+					ok = ok and not filterPropVal(result, property, Category, Optional)
+					ghpDatatypeReport(GHPKey, ok)
 					if ok then
 						raw = result
 						property.Special = true
 					end
 				end
 
-				property.CanRead = ok
+				if ok or isExhausted(property, "ReadMisses") then
+					property.CanRead = ok
+				end
 
 				if not ok or filterPropVal(raw, property, Category, Optional) then
 					raw = __BREAK
@@ -5403,7 +5625,7 @@ local function synsaveinstance(...)
 
 		local GHPFFailed, Fallback = property.GHPFFailed, property.Fallback
 		if GHPFFailed and not Fallback then
-			return __BREAK
+			return __BREAK, not attempted
 		end
 
 		if not GHPFFailed then
@@ -5411,22 +5633,27 @@ local function synsaveinstance(...)
 			if gethiddenproperty_fallback then
 				ok, result = pcall(gethiddenproperty_fallback, instance, PropertyName)
 			end
-			if result == nil and not nilIsValid(Category, Optional) then
+			if result == nil and (Category == "Class" and Fallback or not nilIsValid(Category, Optional)) then -- ! It's always nil for "Class" (WeldConstraint.Part0Internal)
 				ok = nil
 			end
 			if ok then
+				property.GHPFFailed = false
 				return anonymize(result, ValueType)
 			end
-			GHPFFailed = true
-			property.GHPFFailed = true
+			if not gethiddenproperty_fallback or GHPFFailed == nil and isExhausted(property, "GHPFMisses") then
+				property.GHPFFailed = true
+			end
 		end
 
-		if GHPFFailed and Fallback then
+		if Fallback then
 			local ok, result = pcall(Fallback, instance)
 			if ok then
+				property.FallbackWorks = true
 				return anonymize(result, ValueType)
 			end
-			property.Fallback = nil
+			if not property.FallbackWorks and isExhausted(property, "FallbackMisses") then
+				property.Fallback = nil
+			end
 			if __DEBUG_MODE then
 				__DEBUG_MODE("Fix Failed", PropertyName, result)
 			end
@@ -5435,6 +5662,7 @@ local function synsaveinstance(...)
 		return __BREAK
 	end
 
+	table.clear(inheritedProperties) -- what couldn't be read in an earlier save gets another try
 	local function GetInheritedProps(className)
 		local cached = inheritedProperties[className]
 		if cached then
@@ -5444,8 +5672,9 @@ local function synsaveinstance(...)
 		local prop_list = {}
 		local layer = ClassList[className]
 		while layer do
-			local layer_props = layer.Properties
-			table.move(layer_props, 1, #layer_props, #prop_list + 1, prop_list)
+			for _, property in layer.Properties do
+				table.insert(prop_list, table.clone(property)) -- ! readProperty keeps state on these, subclasses must not share it
+			end
 
 			layer = ClassList[layer.Superclass]
 		end
@@ -5477,9 +5706,12 @@ local function synsaveinstance(...)
 		end
 
 		local deferred = {}
+		local NO_CHILDREN = table.freeze({})
 
 		local function recur(instance, parent, ldIgnore, depth, anchor)
-			if entries[instance] then
+			local known = entries[instance]
+			if known then
+				known.parent = known.parent or parent
 				return -- already collected via another root
 			end
 
@@ -5592,7 +5824,7 @@ local function synsaveinstance(...)
 			if skipEntirely ~= false then
 				local children = (override and override.__Children) or (not virtual and instance:GetChildren())
 
-				kids = table.create(#children)
+				kids = #children == 0 and NO_CHILDREN or table.create(#children)
 				for _, child in children do
 					local childIgnore = ldIgnore == true and true or nil
 					if depth >= MaxDepth then
@@ -5605,7 +5837,7 @@ local function synsaveinstance(...)
 					end
 				end
 			end
-			e.children = kids or {}
+			e.children = kids or NO_CHILDREN
 			ordered[#ordered + 1] = instance
 		end
 
@@ -5628,9 +5860,10 @@ local function synsaveinstance(...)
 
 		local roots_kept = table.create(#roots)
 		for _, root in roots do
+			local known = entries[root]
 			recur(root, nil, nil, 1)
 			drainDeferred()
-			if entries[root] then
+			if not known and entries[root] then
 				roots_kept[#roots_kept + 1] = root
 			end
 		end
@@ -5678,17 +5911,50 @@ local function synsaveinstance(...)
 	end
 
 	local function emitBinary(ctx)
-		local function readAll(objs, prop)
+		local function readAll(objs, prop, class)
 			local n = #objs
 			local vals = table.create(n)
+			local propName = prop.Name
+			local direct, unread
 
 			for i = 1, n do
-				yieldIfDue()
-				local raw = readProperty(objs[i], prop)
-				if raw == __BREAK then
-					return nil, i
+				local instance = objs[i]
+				local raw, dead
+				if direct and InstancesOverrides[instance] == nil then
+					if i % 64 == 0 then
+						yieldIfDue()
+					end
+					raw = instance[propName]
+				else
+					yieldIfDue()
+					raw, dead = readProperty(instance, prop)
+					direct = prop.CanRead == true and not prop.Special and Anonymizers == nil
 				end
-				vals[i] = raw
+				if raw ~= __BREAK then
+					vals[i] = raw
+				elseif dead then
+					return nil, i
+				else
+					unread = unread or {}
+					table.insert(unread, i)
+				end
+			end
+
+			if unread then
+				-- * A chunk holds a value for every instance, so the unreadable ones get the default of their class
+				local default = __BREAK
+				if #unread < n then
+					local ok, blank = pcall(Instance.new, class)
+					if ok then
+						default = readProperty(blank, prop)
+					end
+				end
+				if default == __BREAK then
+					return nil, unread[1]
+				end
+				for _, i in unread do
+					vals[i] = default
+				end
 			end
 
 			return vals
@@ -5700,8 +5966,8 @@ local function synsaveinstance(...)
 			buffer.writestring(head, 0, name)
 
 			if compress then
-				local dataStr = compress(chunkBuf:tostring())
-				if dataStr and #dataStr < uncompressedLen then
+				local ok, dataStr = pcall(compress, chunkBuf:tostring())
+				if ok and dataStr and #dataStr < uncompressedLen then
 					buffer.writeu32(head, 4, #dataStr)
 					buffer.writeu32(head, 8, uncompressedLen)
 					return { buf = head, len = 16, str = dataStr }
@@ -5859,7 +6125,7 @@ local function synsaveinstance(...)
 						refCtxArg = sharedStringCtx
 					end
 
-					local vals, failedAt = readAll(objs, prop)
+					local vals, failedAt = readAll(objs, prop, class)
 					if not vals then
 						if __DEBUG_MODE then
 							__DEBUG_MODE("PROP dropped", class, propName, "n=" .. #objs, "failed at " .. failedAt)
@@ -5912,7 +6178,11 @@ local function synsaveinstance(...)
 		-- SSTR must land before the INST/PROP chunks it's referenced from, so it
 		-- goes into the reserved slot rather than at the current end.
 		if sharedStringCtx.count > 0 then
-			local sstrBuf = StreamBuffer.new(64 + sharedStringCtx.count * 32)
+			local sstrSize = 8
+			for _, content in sharedStringCtx.order do
+				sstrSize += 20 + #content
+			end
+			local sstrBuf = StreamBuffer.new(sstrSize)
 			sstrBuf:allocRegion(4) -- version 0 in fresh zeroed capacity
 			sstrBuf:writeu32(sharedStringCtx.count)
 			for i = 1, sharedStringCtx.count do
@@ -5927,6 +6197,7 @@ local function synsaveinstance(...)
 
 		if #propChunks > 0 then
 			table.move(propChunks, 1, #propChunks, #chunks + 1, chunks)
+			table.clear(propChunks)
 		end
 
 		-- PRNT chunk: two interleaved i32 zigzag-delta planes (object ref, parent ref)
@@ -5960,6 +6231,7 @@ local function synsaveinstance(...)
 		-- temporary strings. Each chunk gets one exact allocation and copy pass.
 		local out = table.create(#chunks)
 		for i, c in chunks do
+			chunks[i] = nil -- * Freed one by one, otherwise the whole file is in memory twice here
 			local payloadLen = c.str and #c.str or c.tailLen or 0
 			if payloadLen == 0 then
 				out[i] = buffer.readstring(c.buf, 0, c.len)
@@ -5984,6 +6256,8 @@ local function synsaveinstance(...)
 		local savebuffer, savebuffer_size = {}, 1
 		local header = '<roblox version="4">'
 		local refs = ctx.refs
+		-- ! Per save: sharedStrings lives as long as the session, so it would repeat the strings of every earlier save
+		local savedStrings = setmetatable({}, getmetatable(sharedStrings))
 
 		local function ReturnProperty(tag, propertyName, value)
 			return "<" .. tag .. ' name="' .. propertyName .. '">' .. value .. "</" .. tag .. ">"
@@ -6131,7 +6405,9 @@ local function synsaveinstance(...)
 						else
 							local encoder = XML_Encoders[ValueType]
 
-							if encoder then
+							if encoder == XML_Encoders.SharedString then
+								value, tag = savedStrings[XML_Encoders.BinaryString(raw)], ValueType
+							elseif encoder then
 								value, tag = ReturnValueAndTag(raw, ValueType, encoder)
 							elseif Optional then
 								encoder = XML_Encoders[Optional]
@@ -6183,18 +6459,15 @@ local function synsaveinstance(...)
 			save_hierarchy(extra.collectedRoots, ctx)
 		end
 
-		do
-			local tmp = { "<SharedStrings>" }
-			for value, id in sharedStrings do
-				table.insert(tmp, '<SharedString md5="' .. id .. '">' .. value .. "</SharedString>")
-			end
-
-			if 1 < #tmp then
-				savebuffer[savebuffer_size] = table.concat(tmp)
-				savebuffer_size += 1
-				savebuffer[savebuffer_size] = "</SharedStrings>"
+		if next(savedStrings) then
+			savebuffer[savebuffer_size] = "<SharedStrings>"
+			savebuffer_size += 1
+			for value, id in savedStrings do
+				savebuffer[savebuffer_size] = '<SharedString md5="' .. id .. '">' .. value .. "</SharedString>"
 				savebuffer_size += 1
 			end
+			savebuffer[savebuffer_size] = "</SharedStrings>"
+			savebuffer_size += 1
 		end
 
 		savebuffer[savebuffer_size] =
@@ -6528,15 +6801,14 @@ local function synsaveinstance(...)
 
 		local mainRoots = table.create(#ctx.roots)
 		for _, root in ctx.roots do
-			if not claimed[root] then
+			if not claimed[root] and not ctx.entries[root].parent then
 				mainRoots[#mainRoots + 1] = root
 			end
 		end
 		ctx.mainRoots = mainRoots
 
 		local chunks = OPTIONS.Binary and emitBinary(ctx) or emitXML(ctx)
-
-		attributeRefOfHandle = nil
+		ctx, attributeRefOfHandle = nil, nil -- * Frees one table per instance before the output is joined and written
 
 		if OPTIONS.ReadMe then
 			stampElapsed(chunks, os.clock() - elapse_t)
@@ -6624,6 +6896,9 @@ local function synsaveinstance(...)
 			end
 		end
 	end
+	session.Abort = function()
+		Cleanup(true)
+	end
 	do
 		local Players = service.Players
 
@@ -6674,7 +6949,12 @@ local function synsaveinstance(...)
 					return
 				end
 
-				for _, v in table.clone(f()) do
+				local listed, list = pcall(f)
+				if not listed or type(list) ~= "table" then
+					return
+				end
+
+				for _, v in table.clone(list) do
 					if not done[v] then
 						done[v] = true
 
@@ -6894,6 +7174,7 @@ local function synsaveinstance(...)
 
 	local RiskyOption = OPTIONS.RiskyServicesDisabled
 	RiskyServicesDisabled = type(RiskyOption) == "table" and table.clone(RiskyOption)
+		or { UGC = RiskyOption, Encoding = RiskyOption, Reflection = RiskyOption }
 	if not gethiddenproperty and SaveInstanceOptions_valid.RiskyServicesDisabled == nil then
 		RiskyServicesDisabled.UGC = false
 	end
@@ -6975,6 +7256,7 @@ local function synsaveinstance(...)
 							ard.Parent = Instance.new("Folder")
 							local ok, r = pcall(gethiddenproperty, ard, "parent")
 							GHPShadowed = ok and r ~= nil and type(r) ~= "string"
+							USSI.GHPShadowed = GHPShadowed
 							return not GHPShadowed
 						end,
 					},
@@ -7232,16 +7514,6 @@ local function synsaveinstance(...)
 				COMPRESS_TEST
 			)
 
-			-- Credits @RiskoZS
-			local llz4_compress
-			pcall(function()
-				local llz4 = loadstring(
-					game:HttpGet("https://raw.githubusercontent.com/RiskoZS/llz4/refs/heads/main/llz4.luau", true),
-					"llz4"
-				)()
-				llz4_compress = llz4.compress
-			end)
-
 			local LZ4_PROBE = "\1\2\3\4\5\6\7\8"
 
 			local function lz4Works(f)
@@ -7251,7 +7523,32 @@ local function synsaveinstance(...)
 					and string.byte(out, 1) == #LZ4_PROBE * 16
 					and string.sub(out, 2) == LZ4_PROBE
 			end
-			lz4compress = pickFastestBy("lz4compress", { lz4compress, llz4_compress }, lz4Works, 10, COMPRESS_TEST)
+
+			local executor_lz4compress, picked_lz4compress = lz4compress, nil
+			lz4compress = function(raw) -- * Picked on first use, so that saves without lz4 don't download it
+				if picked_lz4compress == nil then
+					-- Credits @RiskoZS
+					local llz4_compress
+					pcall(function()
+						local llz4 = loadstring(
+							game:HttpGet(
+								"https://raw.githubusercontent.com/RiskoZS/llz4/refs/heads/main/llz4.luau",
+								true
+							),
+							"llz4"
+						)()
+						llz4_compress = llz4.compress
+					end)
+					picked_lz4compress = pickFastestBy(
+						"lz4compress",
+						{ executor_lz4compress, llz4_compress },
+						lz4Works,
+						10,
+						COMPRESS_TEST
+					) or false
+				end
+				return picked_lz4compress and picked_lz4compress(raw)
+			end
 		end
 
 		do
@@ -7294,6 +7591,7 @@ local function synsaveinstance(...)
 	end
 
 	Cleanup()
+	session.Abort = nil
 
 	if ok and not (CopyToClipboard or Callback) and isfile and not isfile(placename) then
 		ok = false
@@ -7341,4 +7639,14 @@ local function synsaveinstance(...)
 	end
 end
 
-return synsaveinstance
+return function(...)
+	local session = { Abort = false }
+	local ok, result = pcall(synsaveinstance, session, ...)
+	if not ok then
+		if session.Abort then -- ! Without this an error during the setup blocks every later save of the session
+			session.Abort()
+		end
+		return error(result, 2)
+	end
+	return result
+end

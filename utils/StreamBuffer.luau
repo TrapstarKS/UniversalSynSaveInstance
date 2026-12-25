@@ -15,6 +15,7 @@ local StreamBuffer = {}
 StreamBuffer.__index = StreamBuffer
 
 local DEFAULT_CAPACITY = 4096
+local MAX_CAPACITY = 2 ^ 30 -- buffer.create errors above 1 GiB
 
 function StreamBuffer.new(initialCapacity)
 	local cap = initialCapacity or DEFAULT_CAPACITY
@@ -31,7 +32,7 @@ function StreamBuffer:reserve(extra)
 		return
 	end
 
-	local newCap = math.max(self.cap * 2, needed, 64)
+	local newCap = math.max(math.min(self.cap * 2, MAX_CAPACITY), needed, 64)
 
 	local newBuf = buffer.create(newCap)
 	buffer.copy(newBuf, 0, self.buf, 0, self.len)
